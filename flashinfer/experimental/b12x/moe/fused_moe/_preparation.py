@@ -2005,6 +2005,18 @@ class _FusedMoeState:
         ):
             if got is not None and got != default and got != planned:
                 raise ValueError(f"{name} differs from the prepared plan")
+        # The plan compiles one clamp order; the binding default is False.
+        if binding.swiglu_clamp_after_silu and not caps.swiglu_clamp_after_silu:
+            raise ValueError("swiglu_clamp_after_silu differs from the prepared plan")
+        if int(binding.hidden_states.shape[1]) != int(caps.k):
+            raise ValueError("hidden size differs from the prepared plan")
+        top_k = (
+            int(binding.routing.topk_ids.shape[1])
+            if binding.routing is not None
+            else binding.top_k
+        )
+        if top_k is not None and int(top_k) != int(caps.num_topk):
+            raise ValueError("top_k differs from the prepared plan")
         if binding.routing is None:
             route = type(
                 "_Route",
@@ -2040,11 +2052,7 @@ class _FusedMoeState:
         device = binding.hidden_states.device
         # Keyed by layout, so layers and variants with identical scratch share
         # one buffer set (callers run one pool lane in stream order).
-        key = (
-            "prepared_sparse",
-            device,
-            tuple((tuple(spec.shape), spec.dtype) for spec in specs),
-        )
+        key = ("prepared_sparse", device, self.scratch.shapes_and_dtypes())
         buffers = pool.workspaces.get(key)
         if buffers is None:
             if pool.frozen:
@@ -2066,14 +2074,13 @@ class _FusedMoeState:
             )
             pool.workspaces[key] = buffers
         selected = _select_sparse_routing(binding, self.route_launcher)
-        output = binding.output
-        if output is None:
-            output = torch.empty_like(binding.hidden_states)
+        # A missing output is allocated by the expert launch, which knows the
+        # output layout and rejects allocation during graph capture.
         dense = self.bind(
             a=binding.hidden_states,
             topk_ids=selected.topk_ids,
             topk_weights=selected.topk_weights,
-            output=output,
+            output=binding.output,
             scratch=buffers,
             input_scales_static=binding.input_scales_static,
             fast_math=fast_math,

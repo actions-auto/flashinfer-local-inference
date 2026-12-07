@@ -9255,6 +9255,7 @@ def _workspace_pool_key(
     num_topk: int,
     device: torch.device,
     dtype: torch.dtype,
+    source_format: str = "modelopt_nvfp4",
 ) -> tuple:
     # Pool-backed workspaces are capacity-based. Avoid
     # exact-shape keys here or long-tail prompt lengths will accumulate one
@@ -9274,6 +9275,8 @@ def _workspace_pool_key(
         num_topk,
         device.index or 0,
         dtype,
+        # Scratch buffer sets and sizes depend on the source format.
+        source_format,
     )
 
 
@@ -9556,6 +9559,7 @@ def _resolve_workspace(
         dtype=plan.dtype,
         quant_mode=plan.quant_mode,
         activation=plan.activation,
+        source_format=plan.spec.source_format,
     )
     resolved = workspace.workspaces.get(key)
     if resolved is None and torch.cuda.is_current_stream_capturing():
@@ -11552,6 +11556,7 @@ def materialize_tp_moe_arena_workspaces(
             num_topk=plan.num_topk,
             device=plan.device,
             dtype=plan.dtype,
+            source_format=plan.spec.source_format,
         )
         existing_selection = selected.get(key)
         if existing_selection is None or required_nbytes > existing_selection[2]:
@@ -11728,7 +11733,6 @@ def build_tp_moe_fp4_binding(
     layer_idx: int | None = None,
     route_expert_map: torch.Tensor | None = None,
     output_expert_map: torch.Tensor | None = None,
-    deterministic_output: bool | None = None,
 ) -> TPMoEFP4Binding:
     workspace = scratch
     if not isinstance(experts, B12XFP4ExpertWeights):
@@ -11783,12 +11787,10 @@ def build_tp_moe_fp4_binding(
         hidden_size=k,
     )
     num_topk = int(topk_ids.shape[1])
-    if deterministic_output is None:
-        deterministic_output = _dynamic_deterministic_output_enabled(
-            quant_mode=quant_mode,
-            device=a.device,
-        )
-    requested_deterministic_output = bool(deterministic_output)
+    requested_deterministic_output = _dynamic_deterministic_output_enabled(
+        quant_mode=quant_mode,
+        device=a.device,
+    )
     plan = plan_tp_moe_execution(
         num_tokens=m,
         num_topk=num_topk,
@@ -17272,6 +17274,12 @@ def _get_route_workspace(
         )
         if needs_growth:
             if workspace.shared_arena is None:
+                if torch.cuda.is_current_stream_capturing():
+                    raise RuntimeError(
+                        "the sparse route workspace is not allocated for CUDA graph "
+                        "capture; make one call with this pool and at least this "
+                        "token count before capture"
+                    )
                 route_workspace = _alloc_route_workspace(
                     num_tokens=m,
                     num_experts=num_experts,
@@ -17628,7 +17636,6 @@ def b12x_sparse_moe_fp4(
     binding: TPMoESparseFP4Binding,
     route_topk_launcher=None,
     decode_config: MoeDecodeConfig | None = None,
-    deterministic_output: bool | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, B12XTopKRouting]:
     """Execute a fully bound ``gate -> top-k -> routed experts`` block.
 
@@ -17686,7 +17693,6 @@ def b12x_sparse_moe_fp4(
         activation_amax=activation_amax,
         layer_idx=layer_idx,
         decode_config=config,
-        deterministic_output=deterministic_output,
     )
     routed_output = b12x_moe_fp4(binding=moe_binding)
     if routing is not None and routed_scaling_factor != 1.0:

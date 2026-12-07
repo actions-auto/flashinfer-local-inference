@@ -877,6 +877,7 @@ def _make_prepared_state(
     experts=None,
     specs=None,
     apply_router_weight_on_input: bool = False,
+    swiglu_clamp_after_silu: bool = False,
 ):
     from types import SimpleNamespace
 
@@ -899,8 +900,12 @@ def _make_prepared_state(
                 swiglu_alpha=swiglu[1],
                 swiglu_beta=swiglu[2],
                 apply_router_weight_on_input=apply_router_weight_on_input,
+                swiglu_clamp_after_silu=swiglu_clamp_after_silu,
+                k=4,
+                num_topk=1,
             ),
             scratch_specs=lambda: specs,
+            shapes_and_dtypes=lambda: tuple((s.shape, s.dtype) for s in specs),
         ),
         config=config,
         route_query=object(),
@@ -940,8 +945,12 @@ class _DenseStub:
 
         def run(state, dense):
             self.runs.append(dense)
-            dense["output"].fill_(self.result_value)
-            return dense["output"]
+            # The expert launch allocates a missing output, as b12x_moe_fp4 does.
+            output = dense["output"]
+            if output is None:
+                output = torch.empty_like(dense["a"])
+            output.fill_(self.result_value)
+            return output
 
         monkeypatch.setattr(_FusedMoeState, "bind", bind)
         monkeypatch.setattr(_FusedMoeState, "run", run)
@@ -972,7 +981,7 @@ def test_prepared_run_sparse_routes_once_and_runs_dense_bind(monkeypatch) -> Non
     assert kwargs["input_scales_static"] is True
     assert kwargs["activation_amax"] is layer_amax
     assert kwargs["layer_idx"] == 3
-    assert out is kwargs["output"]
+    assert kwargs["output"] is None
     assert out.shape == binding.hidden_states.shape
     assert len(kwargs["scratch"]) == 2
     assert kwargs["scratch"][1].shape == (2, 2)
@@ -1208,10 +1217,12 @@ def test_bind_sparse_supplies_plan_quant_mode(
     kwargs = {} if requested is None else {"quant_mode": requested}
     if error:
         with pytest.raises(ValueError, match="quant_mode"):
-            api.bind_sparse(object(), hidden_states=hidden, scratch=object(), **kwargs)
+            api.bind_sparse(
+                object(), hidden_states=hidden, scratch=_make_scratch(), **kwargs
+            )
         assert captured == []
         return
-    api.bind_sparse(object(), hidden_states=hidden, scratch=object(), **kwargs)
+    api.bind_sparse(object(), hidden_states=hidden, scratch=_make_scratch(), **kwargs)
     assert captured[0]["quant_mode"] == lowered
 
 
@@ -1471,3 +1482,75 @@ def test_prepared_sparse_run_matches_dense_run_for_compact_w4a8_plan(
         device=device,
         input_scales_static=True,
     )
+
+
+def test_prepared_run_sparse_rejects_clamp_order_conflict(monkeypatch) -> None:
+    _DenseStub(monkeypatch)
+    binding = replace(
+        _make_precomputed_routing_binding(None), swiglu_clamp_after_silu=True
+    )
+    state = _make_prepared_state(_make_decode_config(), object())
+    with pytest.raises(ValueError, match="swiglu_clamp_after_silu differs"):
+        state.run_sparse(binding)
+    # The binding default runs on a plan compiled with the other clamp order.
+    clamped = _make_prepared_state(
+        _make_decode_config(), object(), swiglu_clamp_after_silu=True
+    )
+    clamped.run_sparse(_make_precomputed_routing_binding(None))
+
+
+@pytest.mark.parametrize(
+    "change,match",
+    [
+        (lambda b: replace(b, hidden_states=torch.randn(2, 8)), "hidden size differs"),
+        (
+            lambda b: replace(
+                b,
+                routing=B12XTopKRouting(
+                    topk_weights=torch.ones(2, 2, dtype=torch.float32),
+                    topk_ids=torch.zeros(2, 2, dtype=torch.int64),
+                ),
+            ),
+            "top_k differs",
+        ),
+    ],
+)
+def test_prepared_run_sparse_checks_geometry_before_routing(
+    monkeypatch, change, match
+) -> None:
+    stub = _DenseStub(monkeypatch)
+    state = _make_prepared_state(_make_decode_config(), object())
+    with pytest.raises(ValueError, match=match):
+        state.run_sparse(change(_make_precomputed_routing_binding(None)))
+    assert stub.select_calls == []
+
+
+def test_bind_sparse_rejects_plans_without_sparse_support(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from b12x.moe.fused_moe import api
+
+    state = SimpleNamespace(scratch=SimpleNamespace(specs=()))
+    monkeypatch.setattr(api, "_state_for", lambda plan, hidden: state)
+    with pytest.raises(NotImplementedError, match="not supported"):
+        api.bind_sparse(
+            SimpleNamespace(), hidden_states=torch.randn(2, 4), scratch=_make_scratch()
+        )
+
+
+def test_workspace_pool_key_separates_source_formats() -> None:
+    args = dict(
+        quant_mode="w4a16",
+        activation="silu",
+        state_E=8,
+        weight_E=8,
+        max_rows=16,
+        k=256,
+        n=128,
+        num_topk=2,
+        device=torch.device("cuda", 0),
+        dtype=torch.bfloat16,
+    )
+    nvfp4 = tp_moe._workspace_pool_key("w4a16", source_format="modelopt_nvfp4", **args)
+    mxfp4 = tp_moe._workspace_pool_key("w4a16", source_format="fp4_e8m0_k32", **args)
+    assert nvfp4 != mxfp4
