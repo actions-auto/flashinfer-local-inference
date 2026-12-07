@@ -34,13 +34,14 @@ def test_tensor_planner_forwards_compressed_scales(compressed, tokens, monkeypat
         ),
     )._impl
     queries = []
-    configure = _compat.TUNING.configure
+    tuning = _compat.TUNING
 
-    def capture(query, **kwargs):
-        queries.append(query)
-        return configure(query, **kwargs)
+    class _Capture:
+        def configure(self, query, **kwargs):
+            queries.append(query)
+            return tuning.configure(query, **kwargs)
 
-    monkeypatch.setattr(_compat.TUNING, "configure", capture)
+    monkeypatch.setattr(_compat, "TUNING", _Capture())
     caps = moe.Caps(
         max_tokens=tokens,
         num_topk=10,
