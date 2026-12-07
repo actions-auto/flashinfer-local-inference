@@ -1308,9 +1308,10 @@ def _assert_prepared_sparse_matches_dense(
                 topk_ids=ids[:m],
                 topk_weights=weights[:m],
                 output=dense_output,
+                # The public bind checks scratch against the whole plan's specs.
                 scratch=tuple(
                     torch.empty(s.shape, dtype=s.dtype, device=device)
-                    for s in state.scratch.scratch_specs()
+                    for s in plan.scratch_specs()
                 ),
                 **bind_kwargs,
             )
@@ -1340,7 +1341,7 @@ def _random_routing(device, tokens, e, topk):
 
 
 def test_prepared_sparse_run_matches_dense_run_for_auto_a16_plan() -> None:
-    """An AUTO plan with an A16 cutoff selects the same variant and recipe."""
+    """An A4 plan with an A16 cutoff selects the same variant and recipe."""
     from b12x.moe import fused_moe as moe
 
     from ..conftest import require_b12x
@@ -1358,7 +1359,7 @@ def test_prepared_sparse_run_matches_dense_run_for_auto_a16_plan() -> None:
     weight_plan = moe.plan_weights(
         source=moe.PackedSource(format="modelopt_nvfp4", w13_layout="w13"),
         activation=moe.ActivationSpec(
-            mode="auto",
+            mode="a4",
             nonlinearity="silu",
             io_dtype=torch.bfloat16,
             a16_max_tokens=cutoff,
