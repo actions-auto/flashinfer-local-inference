@@ -55,13 +55,13 @@ from ._tuning import (
     MoeNvfp4DecodeTcDirectPoolQuery,
 )
 from ._preparation import (
+    variant_for,
     FC2Invocation,
     Nvfp4DecodeTcDirectPoolInvocation,
     RouteTopKInvocation,
     plan_fc2 as _plan_fc2,
     plan_nvfp4_decode_tc_direct_pool,
     plan_route_topk as _plan_route_topk,
-    variant_for,
 )
 from .execution import (
     ExecutionCapacity,
@@ -400,6 +400,9 @@ def uses_expanded_nvfp4_scales(
 
 def _state_for(plan: Plan, hidden_states: torch.Tensor):
     root = require_prepared(plan, "moe.decode", hidden_states.device)
+    if hasattr(root, "for_tokens"):
+        # The same variant rule as the dense prepared bind.
+        return root.for_tokens(hidden_states.shape[0])
     if hasattr(root, "variants"):
         return variant_for(root.variants, hidden_states.shape[0])
     return root
@@ -467,6 +470,11 @@ def bind_sparse(
     """Bind sparse MoE math to an exact prepared native plan."""
     state = _state_for(plan, hidden_states)
     scratch = kwargs.pop("scratch")
+    lowered = state.scratch.caps.quant_mode
+    requested = kwargs.get("quant_mode")
+    if requested is not None and str(requested).lower() != lowered:
+        raise ValueError("quant_mode differs from the prepared plan")
+    kwargs["quant_mode"] = lowered
     return replace(
         build_tp_moe_sparse_fp4_binding(
             scratch=scratch,
