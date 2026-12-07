@@ -15,7 +15,7 @@ from tests.experimental.b12x.preparation.test_precision_choices import (
 @pytest.mark.parametrize("compressed", [False, True])
 @pytest.mark.parametrize("tokens", [1, 16, 128])
 def test_tensor_planner_forwards_compressed_scales(compressed, tokens, monkeypatch):
-    """Legacy ``Caps`` must tune the same inline-scale candidates as the prepared API."""
+    """``Caps`` forwards compressed-scale availability to the decode heuristic."""
     import torch
 
     from b12x.moe import fused_moe as moe

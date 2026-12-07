@@ -16175,7 +16175,14 @@ def b12x_moe_fp4(*, binding: TPMoEFP4Binding) -> torch.Tensor:
     )
     inline_scales = None
     routes_packed = False
-    if experts.nvfp4_csf is not None and plan.decode_config.csf_inline_scales:
+    # Only a prepared W4A16 launch is compiled for inline CSF decoding. The
+    # eager fallback in run_w4a16_moe compiles an expanded-scale kernel, so a
+    # binding without one expands the scales instead.
+    if (
+        experts.nvfp4_csf is not None
+        and plan.decode_config.csf_inline_scales
+        and not (plan.quant_mode == "w4a16" and binding.fused_launch is None)
+    ):
         inline_scales = (
             experts.nvfp4_csf.first.scales,
             experts.nvfp4_csf.second.scales,
