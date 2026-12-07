@@ -1452,6 +1452,7 @@ def test_legacy_caps_w4a16_inline_csf_matches_expanded(tokens: int) -> None:
     from b12x.moe.fused_moe._impl import b12x_moe_fp4
 
     require_b12x()
+    # Caps validates scratch against an indexed device.
     device = torch.device("cuda", torch.cuda.current_device())
     num_experts, hidden, intermediate, topk = 128, 2560, 320, 10
     experts = _make_w4a16_csf_experts(
@@ -1482,9 +1483,13 @@ def test_legacy_caps_w4a16_inline_csf_matches_expanded(tokens: int) -> None:
             decode_config=decode_config,
         )
 
-    expanded = caps()
-    assert expanded.decode_config.backend == "w4a16"
-    inline = caps(replace(expanded.decode_config, csf_inline_scales=True))
+    # Pin both arms: on SM120 the default config is already inline here.
+    default = caps()
+    assert default.decode_config.backend == "w4a16"
+    expanded = caps(replace(default.decode_config, csf_inline_scales=False))
+    inline = caps(replace(default.decode_config, csf_inline_scales=True))
+    assert not expanded.decode_config.csf_inline_scales
+    assert inline.decode_config.csf_inline_scales
     outputs = []
     for scratch_caps in (expanded, inline):
         scratch_plan = plan(scratch_caps)
