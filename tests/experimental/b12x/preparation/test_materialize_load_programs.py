@@ -2357,6 +2357,7 @@ def test_csf_inline_phase2_compile_jobs_narrows_to_prepared_expansion_and_defers
         nvfp4_csf=lsc,
         a1_gscale=torch.ones(1),
         a2_gscale=torch.ones(1),
+        _micro_scale_counts=lambda: (1, 1),
         w1_blockscale=torch.empty(16, dtype=torch.uint8),
         w2_blockscale=torch.empty(16, dtype=torch.uint8),
         num_experts=num_experts,
